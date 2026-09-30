@@ -5,7 +5,7 @@ Two sources:
   AVFoundationSource  OpenCV on the normal macOS camera driver: no sudo, no capture timestamps
 
     from fpvcap import open_receiver
-    with open_receiver() as cap:        # = frame_index="640x480", color="bgr"
+    with open_receiver() as cap:        # 640x480 BGR frames whichever mode the receiver is in
         for f in cap.frames(latest=True):
             process(f.image)
             print(f.age() * 1000)       # ms since this frame's first USB packet arrived
@@ -158,16 +158,15 @@ class _Source:
 class UvcgrabSource(_Source):
     """Frames from `sudo uvcgrab` (HDR=1 stream). sudo asks for the password on the terminal.
 
-    frame_index: a size such as "640x480" (default) gets that size in either firmware mode, so the pipeline
-    always sees the same frame size even though the receiver can come up in a different mode after every
-    session. With a live camera (30 fps) 640x480 frames are complete in MJPEG mode; in YUY2 mode they should fit
-    the USB bandwidth too (~18 MB/s), but without a signal (49 fps) they are cut short and dropped, so nothing
-    arrives. "352x288" is complete in every case and a little faster. None picks the largest frame that is
-    complete without a signal (352x288 in YUY2, 640x480 in MJPEG); a number picks that frame index.
+    frame_index: None (default) takes the largest frame the current firmware mode delivers complete: 640x480 in
+    MJPEG mode, 352x288 in YUY2 mode (its 640x480 frames are always cut short, even with a live 30 fps camera).
+    A size such as "352x288" gets that size in either mode; a number picks that frame index.
+    size: scale every frame to this size (default 640x480), so the pipeline sees the same geometry whichever mode
+    the receiver came up in; Frame.native says what it actually sent. None keeps the native size.
     stream: read an already recorded/produced HDR stream instead of starting uvcgrab (for tests).
     """
 
-    def __init__(self, frame_index: int | str | None = "640x480", color: str = "bgr", size: tuple | None = None,
+    def __init__(self, frame_index: int | str | None = None, color: str = "bgr", size: tuple | None = (640, 480),
                  pad: bool = False, stream: BinaryIO | None = None, log: str = os.path.join(HERE, "last.log")):
         self.color = color
         self.size = size

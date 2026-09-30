@@ -34,7 +34,7 @@ import sys; sys.path.insert(0, "/path/to/analog-video")
 from fpvcap import open_receiver, realtime_thread
 
 realtime_thread()                          # run this thread on performance cores
-with open_receiver() as cap:               # = frame_index="640x480", color="bgr"
+with open_receiver() as cap:               # 640x480 BGR, whichever mode the receiver is in
     for f in cap.frames(latest=True):      # always the newest frame; older ones are dropped, never queued
         result = process(f.image)          # numpy uint8, 480 x 640 x 3, BGR
         print(f.age() * 1000, "ms since the frame's first USB packet")
@@ -70,14 +70,15 @@ been found, so the pipeline asks for a frame size, not a mode.
 |---|---|---|
 | USB id | `18ec:3399` | `18ec:5850` |
 | Sizes (frame index) | 1=640x480, 2=160x120, 3=176x144, 4=320x240, 5=352x288 | 1=640x480, 2=352x288 |
-| 640x480, live camera (30 fps) | should fit USB (~18 MB/s) — **not yet verified** | complete JPEGs, ~43 KB |
+| 640x480, live camera (30 fps) | **cut short** too: ~360 KB of 614 KB (≈59%) | complete JPEGs, ~43 KB |
 | 640x480, no signal (49 fps) | **does not fit USB**: cut short to ~69%, dropped | complete JPEGs (static) |
 | 352x288 | complete frames | complete frames |
 | No signal | black (static only inside cut-short 640x480 frames) | static |
 | macOS driver | 352x288 works; 640x480 without signal shows a green band | works |
 
-**640x480 is the default.** If the receiver is in YUY2 mode and 640x480 frames turn out not to be complete, nothing
-reaches the pipeline — use `frame_index="352x288"`, which is complete in every case.
+**The pipeline always gets 640x480 by default:** in MJPEG mode the real 640x480 frames, in YUY2 mode — whose
+640x480 frames are never complete, even though 30 fps would fit the USB bandwidth — the complete 352x288 frames
+scaled to 640x480 (0.03 ms). `f.native` says which one it got.
 
 ## Latency
 
@@ -118,11 +119,10 @@ a phone.
 ## `fpvcap.py`
 
 ```python
-open_receiver()                          # uvcgrab, 640x480, BGR
+open_receiver()                          # uvcgrab; largest complete frame of the mode, scaled to 640x480, BGR
 open_receiver(color="rgb")               # "bgr" (default), "rgb", "gray", "raw"
-open_receiver(frame_index="352x288")     # smaller, complete in every mode and state
-open_receiver(size=(640, 480))           # scale every frame to this size; f.native tells what the receiver sent
-open_receiver(frame_index=None)          # largest frame complete even without a signal (352x288 / 640x480)
+open_receiver(size=None)                 # native size: 640x480 in MJPEG mode, 352x288 in YUY2 mode
+open_receiver(frame_index="352x288")     # always ask the receiver for 352x288 (complete in every mode)
 open_receiver("avfoundation")            # OpenCV + macOS driver: no sudo, +1–2 frames, no capture timestamps
 
 for f in cap.frames(latest=True):
@@ -188,6 +188,8 @@ that is a security decision for your machine.
 
 ## What we found
 
+- **YUY2 640x480 is never complete.** Even with a live 30 fps camera, when ~18 MB/s would fit the USB link, the
+  chip sends only ~360 KB of each 614 KB frame. In YUY2 mode the largest usable size is 352x288.
 - **Torn frames with a live picture.** For MJPEG 352x288 the chip negotiated only 1280 B per microframe; with a
   live camera the picture came out torn, with a grey bottom and `Corrupt JPEG data: premature end of data segment`.
   Streaming on the alt setting with the most bandwidth made it go away: every JPEG complete, no lost packets.
@@ -212,7 +214,6 @@ that is a security decision for your machine.
 | Receiver missing from the camera list, `receiver not found`, `not configured` | `./uvcgrab --fix`, else replug (click **Allow** if macOS asks to allow the accessory) |
 | `waiting for the receiver` for a few seconds at start | normal: it is re-enumerating after the previous session |
 | `--info` says `receiver not found` while a capture runs | normal: a captured device is hidden from other processes |
-| No frames with the 640x480 default, `last.log` shows `short=` | receiver is in YUY2 mode without a signal (or 640x480 doesn't fit): use `frame_index="352x288"` |
 | No frames, `receiver sends only short frames` in `last.log` | wedged chip: replug |
 | Torn picture, `Corrupt JPEG data` | check `last.log`: `lost=` / `jpeg-no-end=` should be 0; old builds used too little USB bandwidth |
 | Green band | YUY2 at 640x480 without a signal — use 352x288, or `PAD=1` to see the static |
@@ -223,7 +224,6 @@ that is a security decision for your machine.
 
 ## Open questions
 
-- Does YUY2 640x480 arrive complete with a live 30 fps camera (it should fit the USB bandwidth)?
 - Camera-to-screen and camera-to-CV-result latency.
 - How the receiver handles a PAL camera.
 - What decides the firmware mode, and how to keep it fixed.
