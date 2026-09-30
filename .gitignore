@@ -1,0 +1,11 @@
+# build outputs
+/uvcgrab
+/avlat
+# runtime
+last.log
+__pycache__/
+# captures
+*.yuv
+*.mp4
+*.png
+.DS_Store
