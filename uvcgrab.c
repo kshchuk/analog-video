@@ -45,7 +45,7 @@ static unsigned char *frame;
 static size_t fsize;  // YUY2: exact frame size; MJPEG: buffer capacity
 static size_t flen;
 static int mjpeg, fid = -1, ferr, active, out_on, pad_short, debug_left;
-static long s_ok, s_short, s_long, s_err, s_pkts;
+static long s_ok, s_short, s_long, s_err, s_pkts, s_perr, s_noeoi;
 static size_t s_lastlen;
 
 static void on_sig(int s) { (void)s; stop = 1; }
@@ -145,6 +145,10 @@ static void emit(void) {
     if (mjpeg) {
         // a usable JPEG fits the buffer and starts with the SOI marker
         if (flen <= fsize && frame[0] == 0xFF && frame[1] == 0xD8) {
+            // a complete JPEG ends with EOI (FFD9), possibly followed by padding
+            int eoi = 0;
+            for (size_t i = flen; i >= 2 && i > flen - 16 && !eoi; i--) eoi = frame[i - 2] == 0xFF && frame[i - 1] == 0xD9;
+            if (!eoi) s_noeoi++;
             s_ok++;
             record_span();
             write_frame(flen);
@@ -182,7 +186,12 @@ static void LIBUSB_CALL on_xfer(struct libusb_transfer *t) {
     }
     for (int i = 0; i < t->num_iso_packets; i++) {
         struct libusb_iso_packet_descriptor *p = &t->iso_packet_desc[i];
-        if (p->status != LIBUSB_TRANSFER_COMPLETED || p->actual_length < 2) continue;
+        if (p->status != LIBUSB_TRANSFER_COMPLETED) {
+            s_perr++;  // lost packet: its part of the frame is missing
+            ferr = 1;
+            continue;
+        }
+        if (p->actual_length < 2) continue;
         unsigned char *b = libusb_get_iso_packet_buffer_simple(t, i);
         int hl = b[0], fl = b[1];
         if (hl < 2 || hl > (int)p->actual_length) continue;
@@ -409,16 +418,15 @@ int main(int argc, char **argv) {
     frame = malloc(fsize);
     outbuf = malloc(fsize);
 
-    // smallest alt setting whose bandwidth fits the negotiated payload size
+    // The alt setting with the most bandwidth. With a live picture the chip negotiated 1280 B/microframe for
+    // MJPEG 352x288 but then sent frames with parts missing; nothing else shares this USB link, so there's no
+    // reason to give it less than the most it supports.
     int alt = -1, best = 0, ep = 0, pkt = 0;
     for (int a = 1; a < vsi->num_altsetting; a++) {
         const struct libusb_interface_descriptor *d = &vsi->altsetting[a];
         if (!d->bNumEndpoints) continue;
         int m = d->endpoint[0].wMaxPacketSize, bytes = (m & 0x7ff) * (((m >> 11) & 3) + 1);
-        int fits = bytes >= (int)maxpay;
-        if (alt < 0 || (fits && (best < (int)maxpay || bytes < best)) || (!fits && best < (int)maxpay && bytes > best)) {
-            alt = a; best = bytes; ep = d->endpoint[0].bEndpointAddress;
-        }
+        if (bytes > best) { alt = a; best = bytes; ep = d->endpoint[0].bEndpointAddress; }
     }
     if (env("ALT")) {
         alt = atoi(env("ALT"));
@@ -453,9 +461,9 @@ int main(int argc, char **argv) {
         libusb_handle_events_timeout_completed(NULL, &tv, NULL);
         if (time(NULL) != last) {
             last = time(NULL);
-            fprintf(stderr, "frames/s ok=%ld short=%ld long=%ld err-flag=%ld dropped=%ld | packets=%ld last=%zu"
-                    " | first packet -> frame ready avg %.1f max %.1f ms\n",
-                    s_ok, s_short, s_long, s_err, s_dropped, s_pkts, s_lastlen,
+            fprintf(stderr, "frames/s ok=%ld short=%ld long=%ld err-flag=%ld dropped=%ld jpeg-no-end=%ld | packets=%ld"
+                    " lost=%ld last=%zu | first packet -> frame ready avg %.1f max %.1f ms\n",
+                    s_ok, s_short, s_long, s_err, s_dropped, s_noeoi, s_pkts, s_perr, s_lastlen,
                     span_n ? span_sum / span_n : 0.0, span_max);
             // a YUY2 size that fits the USB bandwidth yet only short frames: the chip is in the wedged state
             // seen after killed sessions and repeated resets; only physically replugging it has cured that
@@ -463,7 +471,7 @@ int main(int argc, char **argv) {
             if (!mjpeg && !pad_short && s_ok == 0 && s_short > 10 && fsize * 50 < 23000000 && !warned++)
                 fprintf(stderr, "receiver sends only short frames (%zu of %zu bytes): unplug and replug it\n",
                         s_lastlen, fsize);
-            s_ok = s_short = s_long = s_err = s_pkts = s_dropped = 0;
+            s_ok = s_short = s_long = s_err = s_pkts = s_dropped = s_perr = s_noeoi = 0;
             span_sum = span_max = 0;
             span_n = 0;
         }

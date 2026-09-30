@@ -5,7 +5,7 @@ Two sources:
   AVFoundationSource  OpenCV on the normal macOS camera driver: no sudo, no capture timestamps
 
     from fpvcap import open_receiver
-    with open_receiver() as cap:        # = frame_index="352x288", color="bgr": 352x288 in both modes, ~18.5 ms
+    with open_receiver() as cap:        # = frame_index="640x480", color="bgr"
         for f in cap.frames(latest=True):
             process(f.image)
             print(f.age() * 1000)       # ms since this frame's first USB packet arrived
@@ -158,13 +158,16 @@ class _Source:
 class UvcgrabSource(_Source):
     """Frames from `sudo uvcgrab` (HDR=1 stream). sudo asks for the password on the terminal.
 
-    frame_index: a size such as "352x288" (default) gets that size in either firmware mode, so the pipeline
+    frame_index: a size such as "640x480" (default) gets that size in either firmware mode, so the pipeline
     always sees the same frame size even though the receiver can come up in a different mode after every
-    session; None picks 352x288 in YUY2 mode and 640x480 in MJPEG mode; a number picks that frame index.
+    session. With a live camera (30 fps) 640x480 frames are complete in MJPEG mode; in YUY2 mode they should fit
+    the USB bandwidth too (~18 MB/s), but without a signal (49 fps) they are cut short and dropped, so nothing
+    arrives. "352x288" is complete in every case and a little faster. None picks the largest frame that is
+    complete without a signal (352x288 in YUY2, 640x480 in MJPEG); a number picks that frame index.
     stream: read an already recorded/produced HDR stream instead of starting uvcgrab (for tests).
     """
 
-    def __init__(self, frame_index: int | str | None = "352x288", color: str = "bgr", size: tuple | None = None,
+    def __init__(self, frame_index: int | str | None = "640x480", color: str = "bgr", size: tuple | None = None,
                  pad: bool = False, stream: BinaryIO | None = None, log: str = os.path.join(HERE, "last.log")):
         self.color = color
         self.size = size
