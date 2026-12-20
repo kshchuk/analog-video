@@ -3,6 +3,7 @@
 Two sources:
   UvcgrabSource       our libusb driver (uvcgrab): lowest latency, capture timestamps, needs sudo
   AVFoundationSource  OpenCV on the normal macOS camera driver: no sudo, no capture timestamps
+  WsdrSource          an RTL8812BU Wi-Fi dongle as an SDR (wsdr_live): 60 fields/s, capture timestamps, no sudo
 
     from fpvcap import open_receiver
     with open_receiver() as cap:        # 640x480 BGR frames whichever mode the receiver is in
@@ -226,6 +227,92 @@ class UvcgrabSource(_Source):
                 self.proc.kill()
 
 
+class WsdrSource(UvcgrabSource):
+    """Frames from an RTL8812BU Wi-Fi dongle used as an SDR (wsdr_live: wsdr-studio's receiver + fpvDROID decoder).
+
+    No sudo. Each NTSC field is a frame (~59.94/s): 720x242 field lines (smooth=True: 720x484 edge-interpolated),
+    scaled to size like the other sources. t_capture is when the field's first line was on air (CLOCK_UPTIME_RAW),
+    t_ready when wsdr_live wrote it. The dongle comes up on USB 2 after every plug-in: it is switched to USB 3
+    (wsdr_usbmode) and wsdr_live started again when it says so.
+    freq: the VTX channel in Hz (E3 = 5665 MHz). gain: fixed RF gain in dB (6-10 best close by; higher overloads).
+    """
+
+    WSDR = os.path.expanduser(os.environ.get("WSDR_STUDIO", "~/tmp/wsdr/wsdr-studio"))
+
+    def __init__(self, freq: float = 5665e6, gain: float = 10, color: str = "bgr", size: tuple | None = (640, 480),
+                 smooth: bool = False, comb: bool = False, log: str = os.path.join(HERE, "wsdr_live.log")):
+        self.color = color
+        self.size = size
+        self.seq = 0
+        self._hd = bytearray(HEADER.size)
+        cmd = [os.path.join(self.WSDR, "build", "wsdr_live"), "--freq", str(freq), "--gain", str(gain)]
+        cmd += ["--smooth"] if smooth else []
+        cmd += ["--comb"] if comb else []
+        for attempt in range(2):
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=open(log, "a"), bufsize=0)
+            self.stream = self.proc.stdout
+            hd = self._peek()
+            if hd is not None:
+                self._first_hd = hd
+                return
+            code = self.proc.wait()
+            if code == 4 and attempt == 0 and self._to_usb3():
+                continue
+            raise IOError(f"wsdr_live exited with {code} (see {log})")
+
+    def _peek(self):
+        """the first frame header (None: wsdr_live ended before any frame)"""
+        return bytes(self._hd) if self._fill(self._hd) else None
+
+    def read_raw(self) -> _Raw | None:
+        if getattr(self, "_first_hd", None) is not None:
+            self._first_hd = None  # already in self._hd
+            magic, length, w, h, fourcc, t_first, t_ready = HEADER.unpack(self._hd)
+            data = np.empty(length, np.uint8)
+            if not self._fill(data):
+                return None
+            self.seq += 1
+            return _Raw(data, w, h, fourcc, self.seq, now(), t_first, t_ready)
+        return super().read_raw()
+
+    @classmethod
+    def _to_usb3(cls) -> bool:
+        """switch the dongle (2357:0138 / pid 0xb812) to USB 3 with wsdr_usbmode; True when it came back on USB 3"""
+        loc = cls._location()
+        if loc is None:
+            return False
+        ports = ".".join(c for c in loc[2:] if c != "0")
+        tool = os.path.join(cls.WSDR, "external", "wifi-sdr", "build", "wsdr_usbmode")
+        subprocess.run([tool, "--bus", "0", "--port", ports, "--to", "3", "--pid", "0xb812"],
+                       capture_output=True, timeout=60)
+        for _ in range(30):
+            time.sleep(0.5)
+            if cls._superspeed():
+                time.sleep(1.0)
+                return True
+        return False
+
+    @staticmethod
+    def _ioreg() -> str:
+        return subprocess.run(["ioreg", "-p", "IOUSB", "-w0", "-l"], capture_output=True, text=True).stdout
+
+    @classmethod
+    def _location(cls) -> str | None:
+        import re
+        m = re.search(r"802\.11ac NIC@([0-9a-f]{8})", cls._ioreg())
+        return m.group(1) if m else None
+
+    @classmethod
+    def _superspeed(cls) -> bool:
+        import re
+        text = cls._ioreg()
+        i = text.find("802.11ac NIC@")
+        if i < 0:
+            return False
+        m = re.search(r'"Device Speed" = (\d+)', text[i:i + 20000])
+        return bool(m) and int(m.group(1)) >= 3  # 2: high speed (USB 2), 3: super speed (USB 3)
+
+
 class AVFoundationSource(_Source):
     """Frames through OpenCV and the macOS camera driver. Works in MJPEG mode, and in YUY2 mode at 352x288.
     ~1-2 frames more latency than uvcgrab, and no capture timestamps.
@@ -272,5 +359,7 @@ def find_avfoundation_index(name: str = "USB2.0 PC CAMERA") -> int:
 
 
 def open_receiver(driver: str = "uvcgrab", **kw) -> _Source:
-    """driver: "uvcgrab" (lowest latency, sudo) or "avfoundation" (no sudo)."""
+    """driver: "uvcgrab" (lowest latency, sudo), "avfoundation" (no sudo) or "wsdr" (RTL8812BU dongle as an SDR)."""
+    if driver == "wsdr":
+        return WsdrSource(**kw)
     return UvcgrabSource(**kw) if driver == "uvcgrab" else AVFoundationSource(**kw)
